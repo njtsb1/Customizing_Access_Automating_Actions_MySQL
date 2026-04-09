@@ -1,0 +1,301 @@
+- Project - Customizing Access and Automating Actions in MySQL
+
+- Part 1 - Views and access control
+
+```sql
+-- USE DATABASE
+USE company_constraints;
+```
+
+- 1. Requested views
+
+```sql
+-- 1) Number of employees per department and location
+CREATE OR REPLACE VIEW v_emp_count_by_dept_location AS
+SELECT
+  d.Dnumber AS dept_number,
+  d.Dname AS dept_name,
+  dl.Dlocation AS location,
+  COUNT(e.Ssn) AS employee_count
+FROM department d
+LEFT JOIN dept_locations dl ON d.Dnumber = dl.Dnumber
+LEFT JOIN employee e ON e.Dno = d.Dnumber
+GROUP BY d.Dnumber, d.Dname, dl.Dlocation;
+
+-- 2) List of departments and their managers
+CREATE OR REPLACE VIEW v_departments_and_managers AS
+SELECT
+  d.Dnumber AS dept_number,
+  d.Dname AS dept_name,
+  d.Mgr_ssn AS mgr_ssn,
+  CONCAT(m.Fname, ' ', COALESCE(m.Minit,''), ' ', m.Lname) AS mgr_name,
+  d.Mgr_start_date AS mgr_start_date
+FROM department d
+LEFT JOIN employee m ON d.Mgr_ssn = m.Ssn;
+
+-- 3) Projects ordered by number of employees (descending)
+CREATE OR REPLACE VIEW v_projects_by_employee_count AS
+SELECT
+  p.Pnumber AS project_number,
+  p.Pname AS project_name,
+  p.Dnum AS dept_number,
+  COUNT(w.Essn) AS employee_count
+FROM project p
+LEFT JOIN works_on w ON p.Pnumber = w.Pno
+GROUP BY p.Pnumber, p.Pname, p.Dnum
+ORDER BY employee_count DESC;
+
+-- 4) List of projects, departments and managers
+CREATE OR REPLACE VIEW v_projects_departments_managers AS
+SELECT
+  p.Pnumber AS project_number,
+  p.Pname AS project_name,
+  p.Plocation AS project_location,
+  d.Dnumber AS dept_number,
+  d.Dname AS dept_name,
+  d.Mgr_ssn AS mgr_ssn,
+  CONCAT(m.Fname, ' ', COALESCE(m.Minit,''), ' ', m.Lname) AS mgr_name
+FROM project p
+LEFT JOIN department d ON p.Dnum = d.Dnumber
+LEFT JOIN employee m ON d.Mgr_ssn = m.Ssn;
+
+-- 5) Which employees have dependents and whether they are managers
+CREATE OR REPLACE VIEW v_employees_with_dependents_and_manager_flag AS
+SELECT
+  e.Ssn AS employee_ssn,
+  CONCAT(e.Fname, ' ', COALESCE(e.Minit,''), ' ', e.Lname) AS employee_name,
+  e.Dno AS dept_number,
+  CASE WHEN EXISTS (
+      SELECT 1 FROM dependent d WHERE d.Essn = e.Ssn
+  ) THEN 'YES' ELSE 'NO' END AS has_dependents,
+  CASE WHEN EXISTS (
+      SELECT 1 FROM department dept WHERE dept.Mgr_ssn = e.Ssn
+  ) THEN 'YES' ELSE 'NO' END AS is_manager
+FROM employee e;
+```
+
+- 2. Creating users and permissions (example)
+
+Requirements: create a `manager` user with access to `employee` and `department` information. Create an `employee_user` who does not have direct access to department/manager tables but can query the appropriate views.
+
+```sql
+-- Create users (adjust host and passwords according to policy)
+CREATE USER IF NOT EXISTS 'gerente'@'localhost' IDENTIFIED BY 'Gerente-2026';
+CREATE USER IF NOT EXISTS 'employee_user'@'localhost' IDENTIFIED BY 'Employee-2026';
+
+-- Example: grant manager full (or restricted) access on employee and department tables
+GRANT SELECT, INSERT, UPDATE, DELETE ON company_constraints.employee TO 'gerente'@'localhost';
+GRANT SELECT, UPDATE ON company_constraints.department TO 'gerente'@'localhost';
+
+-- For employee_user: revoke all privileges and grant only view access
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'employee_user'@'localhost';
+
+-- Ensure employee_user does not have direct SELECT on department and employee tables
+REVOKE SELECT ON company_constraints.department FROM 'employee_user'@'localhost';
+REVOKE SELECT ON company_constraints.employee FROM 'employee_user'@'localhost';
+
+-- Grant SELECT only on the required views
+GRANT SELECT ON company_constraints.v_emp_count_by_dept_location TO 'employee_user'@'localhost';
+GRANT SELECT ON company_constraints.v_projects_by_employee_count TO 'employee_user'@'localhost';
+GRANT SELECT ON company_constraints.v_projects_departments_managers TO 'employee_user'@'localhost';
+GRANT SELECT ON company_constraints.v_employees_with_dependents_and_manager_flag TO 'employee_user'@'localhost';
+GRANT SELECT ON company_constraints.v_departments_and_managers TO 'gerente'@'localhost'; -- manager can also query this view
+
+-- Optional: allow manager to create/alter views (if desired)
+GRANT CREATE VIEW, ALTER ROUTINE ON company_constraints.* TO 'gerente'@'localhost';
+
+-- Apply changes
+FLUSH PRIVILEGES;
+```
+
+- Security and best-practice notes
+
+- Avoid storing plaintext passwords in scripts for production; use secure provisioning.
+- Grant the least privilege necessary (principle of least privilege).
+- If you want `employee_user` to see only anonymized data, create views that mask SSN and other sensitive fields.
+
+---
+
+- Part 2 - Triggers (e‑commerce and employee)
+
+Below are examples of `BEFORE DELETE` (user archiving) and `BEFORE UPDATE` (salary change logging) triggers. A `BEFORE INSERT` for `employee` is also included to set defaults and validations.
+
+- 1 - Prepare auxiliary tables (archives and logs)
+
+```sql
+-- Archive table for deleted users (e-commerce)
+CREATE TABLE IF NOT EXISTS users_archive (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  username VARCHAR(255),
+  email VARCHAR(255),
+  data JSON,
+  deleted_by VARCHAR(255),
+  deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Log table for salary changes
+CREATE TABLE IF NOT EXISTS salary_changes (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  employee_ssn VARCHAR(20) NOT NULL,
+  old_salary DECIMAL(15,2),
+  new_salary DECIMAL(15,2),
+  changed_by VARCHAR(255),
+  changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Messages table for notifications/alerts (optional)
+CREATE TABLE IF NOT EXISTS user_messages (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  message TEXT,
+  ssn VARCHAR(20),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+- 2 - Trigger BEFORE DELETE — archive user before removal
+
+```sql
+DELIMITER //
+
+CREATE TRIGGER trg_users_before_delete
+BEFORE DELETE ON users
+FOR EACH ROW
+BEGIN
+  -- Insert a copy of the deleted user's data into the archive table
+  INSERT INTO users_archive (user_id, username, email, data, deleted_by)
+  VALUES (OLD.id, OLD.username, OLD.email, JSON_OBJECT('all', CONCAT(OLD.*)), USER());
+
+  -- Additional example: create a message for the support team
+  INSERT INTO user_messages (message, ssn)
+  VALUES (CONCAT('User removed: ', OLD.username, ' (id=', OLD.id, ')'), NULL);
+END;
+//
+
+DELIMITER ;
+```
+
+- 3 - Trigger BEFORE UPDATE — log salary changes (employee)
+
+```sql
+DELIMITER //
+
+CREATE TRIGGER trg_employee_before_update_salary
+BEFORE UPDATE ON employee
+FOR EACH ROW
+BEGIN
+  -- If the salary changed, record it in the log
+  IF NEW.Salary IS NOT NULL AND OLD.Salary IS NOT NULL AND NEW.Salary <> OLD.Salary THEN
+    INSERT INTO salary_changes (employee_ssn, old_salary, new_salary, changed_by)
+    VALUES (OLD.Ssn, OLD.Salary, NEW.Salary, USER());
+  END IF;
+
+  -- Business rule example: prevent salary reduction greater than 20% (adjust as needed)
+  IF OLD.Salary IS NOT NULL AND NEW.Salary IS NOT NULL AND NEW.Salary < OLD.Salary * 0.8 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Salary reduction greater than 20% is not allowed';
+  END IF;
+END;
+//
+
+DELIMITER ;
+```
+
+- 4 - Trigger BEFORE INSERT — validations and defaults for employee
+
+```sql
+DELIMITER //
+
+CREATE TRIGGER trg_employee_before_insert_defaults
+BEFORE INSERT ON employee
+FOR EACH ROW
+BEGIN
+  -- If Salary is NULL, assign a minimum base salary (e.g., 20000)
+  IF NEW.Salary IS NULL THEN
+    SET NEW.Salary = 20000.00;
+  END IF;
+
+  -- If Address is NULL, create a message asking the employee to update their address
+  IF NEW.Address IS NULL THEN
+    INSERT INTO user_messages (message, ssn)
+    VALUES (CONCAT('Please update your address, ', NEW.Fname, ' ', NEW.Lname), NEW.Ssn);
+  END IF;
+
+  -- Example: set a default Super_ssn by department if not provided
+  IF NEW.Super_ssn IS NULL THEN
+    CASE NEW.Dno
+      WHEN 1 THEN SET NEW.Super_ssn = '333445555';
+      WHEN 2 THEN SET NEW.Super_ssn = '888665555';
+      ELSE SET NEW.Super_ssn = NULL;
+    END CASE;
+  END IF;
+END;
+//
+
+DELIMITER ;
+```
+
+Notes:
+
+- Adjust business rules (minimum salary, percentages, default SSNs) according to company policy.
+- Use `SIGNAL` to block operations that violate rules and return clear error messages.
+
+---
+
+- File structure
+
+- `create_views_and_permissions.sql` - contains views and user creation / GRANT commands.
+- `aux_tables_and_triggers.sql` - contains auxiliary tables (archive/log) and triggers.
+
+- Recommended execution order
+
+1. Connect to MySQL with a DDL-privileged user (root or DBA).
+
+2. Select the database:
+
+   ```sql
+   USE company_constraints;
+   ```
+
+3. Run  `create_views_and_permissions.sql`.
+4. Run  `aux_tables_and_triggers.sql`.
+5. Test the views:
+
+   ```sql
+   SELECT * FROM v_emp_count_by_dept_location LIMIT 10;
+   SELECT * FROM v_departments_and_managers LIMIT 10;
+   SELECT * FROM v_projects_by_employee_count LIMIT 10;
+   SELECT * FROM v_projects_departments_managers LIMIT 10;
+   SELECT * FROM v_employees_with_dependents_and_manager_flag LIMIT 10;
+   ```
+
+6. Test triggers:
+   - BEFORE INSERT: insert an `employee` without `Address` and check `user_messages`.
+   - BEFORE UPDATE: update `employee.Salary` and check `salary_changes`.
+   - BEFORE DELETE: delete a `users` row and check `users_archive`.
+
+- Quick test (examples)
+
+```sql
+-- Test BEFORE INSERT employee
+INSERT INTO employee (Fname, Minit, Lname, Ssn, Bdate, Address, Sex, Salary, Super_ssn, Dno)
+VALUES ('Test', 'T', 'User', '999888777', '1990-01-01', NULL, 'M', NULL, NULL, 1);
+
+SELECT * FROM user_messages WHERE ssn = '999888777';
+SELECT * FROM employee WHERE Ssn = '999888777';
+
+-- Test BEFORE UPDATE salary
+UPDATE employee SET Salary = Salary * 1.10 WHERE Ssn = '999888777';
+SELECT * FROM salary_changes WHERE employee_ssn = '999888777';
+
+-- Test BEFORE DELETE users (adjust to your users table)
+DELETE FROM users WHERE id = 123;
+SELECT * FROM users_archive WHERE user_id = 123;
+```
+
+- Best practices and recommendations
+
+- Backup: always back up data before applying triggers that modify or archive records.
+- Test environment: validate triggers in a staging environment before production.
+- Auditing: record `USER()` and `CURRENT_TIMESTAMP` in logs for auditability.
+- Performance: triggers run per row; avoid heavy processing inside triggers. Offload heavy work to asynchronous jobs if needed.
+- Error handling: use `SIGNAL` to block invalid operations and provide clear messages to clients.
